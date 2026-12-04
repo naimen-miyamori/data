@@ -1,0 +1,15 @@
+{
+  "name": "superstore-dashboard-tools",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Node dependencies for tools/make_map.mjs (map asset) and tools/render_check.mjs (render audit)",
+  "license": "UNLICENSED",
+  "dependencies": {
+    "d3-geo": "^3.1.2",
+    "d3-geo-projection": "^4.0.1",
+    "jsdom": "^29.1.1",
+    "topojson-client": "^3.1.0",
+    "topojson-server": "^3.0.1",
+    "topojson-simplify": "^3.0.3"
+  }
+}

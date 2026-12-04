@@ -1,0 +1,15 @@
+# Source workbook is not distributed with the repository - place it at data/Sample - Superstore.xlsx
+data/
+*.xlsx
+
+# Local environments
+tools/.venv/
+tools/node_env/node_modules/
+__pycache__/
+
+# Map source geometry (2.3 MB) - only needed to regenerate assets/na_map.json, see README
+tools/geo/
+
+# Scratch output
+scratch/
+*.tmp
