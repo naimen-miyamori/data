@@ -8,9 +8,9 @@ Standard library only (no pandas / openpyxl needed).  The script
 
   1. reads the "Orders" sheet straight from the .xlsx (zip + XML),
   2. validates every row and stops on anything that would make a number wrong,
-  3. aggregates sales into small cubes (month x dimension),
-  4. reconciles every cube against the grand total,
-  5. writes one self-contained, interactive HTML file.
+  3. exports every order line in compact columns (sales as exact integers of 1/100 cent),
+  4. checks the export reproduces the source exactly,
+  5. writes one self-contained, interactive HTML file that filters and aggregates in the browser.
 
 Nothing is filtered, de-duplicated, or imputed: every source row is counted once.
 """
@@ -37,9 +37,6 @@ EXPECTED_COLUMNS = [
     "Segment", "Country/Region", "City", "State/Province", "Postal Code", "Region", "Product ID",
     "Category", "Sub-Category", "Product Name", "Sales", "Quantity", "Discount", "Profit",
 ]
-# The workbook has no manufacturer column.  Same rule Tableau users apply to this dataset:
-# manufacturer = first word of the product name (case-insensitive), plus these spelling aliases.
-MANUFACTURER_ALIASES = {"hp": "Hewlett-Packard", "hewlett": "Hewlett-Packard", "hewlett-packard": "Hewlett-Packard"}
 TOLERANCE = 0.005  # dollars; reconciliation tolerance for floating-point sums
 
 
@@ -170,107 +167,112 @@ def load_orders(xlsx: Path) -> tuple[list[dict], list[str]]:
     return orders, notes
 
 
-# ----------------------------------------------------------------------------- aggregate
-def manufacturer_key(product_name: str) -> str:
-    first = product_name.split()[0]
-    return MANUFACTURER_ALIASES.get(first.lower(), first).lower()
+# ----------------------------------------------------------------------------- export rows
+UNITS = 10_000  # sales are exported as integers of 1/100 cent so every sum in the page is exact
 
 
-def fsum_round(values) -> float:
-    return round(math.fsum(values), 4)
+def manufacturer_mapper(groups: dict[str, str]):
+    """Product name -> manufacturer, using the reference workbook's group.
+
+    Names the group does not list fall back to a group whose name equals the first word of the
+    product name (case-insensitive), otherwise to "Other".  Returns (function, fallback log).
+    """
+    norm = lambda s: " ".join(s.split())
+    exact = {norm(k): v for k, v in groups.items()}
+    by_word = {g.lower(): g for g in set(groups.values()) if g != "Other"}
+    fallback: dict[str, str] = {}
+
+    def lookup(name: str) -> str:
+        key = norm(name)
+        if key in exact:
+            return exact[key]
+        group = by_word.get(key.split()[0].lower(), "Other")
+        fallback[name] = group
+        return group
+    return lookup, fallback
 
 
-def build_data(orders: list[dict], notes: list[str], xlsx: Path, map_asset: dict) -> dict:
+def build_data(orders: list[dict], notes: list[str], xlsx: Path, map_asset: dict, groups: dict) -> dict:
     first, last = min(o["order_date"] for o in orders), max(o["order_date"] for o in orders)
     years = list(range(first.year, last.year + 1))
-    months = [f"{y}-{m:02d}" for y in years for m in range(1, 13)]
-    midx = {m: i for i, m in enumerate(months)}
+    mfr_of, fallback = manufacturer_mapper(groups)
 
-    def month_cube(key: str) -> dict[str, list[float]]:
-        buckets: dict[str, list[list[float]]] = defaultdict(lambda: [[] for _ in months])
-        for o in orders:
-            buckets[o[key]][midx[o["order_date"].strftime("%Y-%m")]].append(o["Sales"])
-        return {k: [fsum_round(c) for c in v] for k, v in sorted(buckets.items())}
+    def index(values) -> tuple[list[str], dict[str, int]]:
+        names = sorted(set(values))
+        return names, {n: i for i, n in enumerate(names)}
 
-    def year_cube(keyfn) -> dict:
-        buckets: dict = defaultdict(lambda: [[] for _ in years])
-        for o in orders:
-            buckets[keyfn(o)][o["order_date"].year - years[0]].append(o["Sales"])
-        return {k: [fsum_round(c) for c in v] for k, v in buckets.items()}
+    states, st_i = index(o["State/Province"] for o in orders)
+    regions, rg_i = index(o["Region"] for o in orders)
+    countries, ct_i = index(o["Country/Region"] for o in orders)
+    cities, cy_i = index(o["City"] for o in orders)
+    segments, sg_i = index(o["Segment"] for o in orders)
+    categories, ca_i = index(o["Category"] for o in orders)
+    subcats, sb_i = index(o["Sub-Category"] for o in orders)
+    products, pr_i = index(o["Product Name"] for o in orders)
+    customers, cu_i = index(o["Customer Name"] for o in orders)
+    order_ids, oi_i = index(o["Order ID"] for o in orders)
+    zips, zp_i = index(str(o["Postal Code"]) for o in orders)
+    mfrs, mf_i = index(mfr_of(p) for p in products)
+    state_of = {o["State/Province"]: o for o in orders}
+    sub_cat = {o["Sub-Category"]: o["Category"] for o in orders}
 
-    region, category = month_cube("Region"), month_cube("Category")
-    subcat, segment = month_cube("Sub-Category"), month_cube("Segment")
-    state_m = month_cube("State/Province")
-    state_info = {o["State/Province"]: (o["Country/Region"], o["Region"]) for o in orders}
-    states = {s: {"country": state_info[s][0], "region": state_info[s][1], "m": v} for s, v in state_m.items()}
-
-    city_raw = year_cube(lambda o: (o["State/Province"], o["City"]))
-    cities: dict[str, dict[str, list[float]]] = defaultdict(dict)
-    for (s, c), v in sorted(city_raw.items()):
-        cities[s][c] = v
-
-    # manufacturers: merge case variants, display the most common spelling
-    spelling: dict[str, Counter] = defaultdict(Counter)
+    epoch = dt.date(1970, 1, 1)
+    cols: dict[str, list] = {k: [] for k in ("od", "ship", "st", "city", "seg", "sub", "prod", "cust", "oid", "zip", "qty", "s")}
     for o in orders:
-        first_word = o["Product Name"].split()[0]
-        spelling[manufacturer_key(o["Product Name"])][MANUFACTURER_ALIASES.get(first_word.lower(), first_word)] += 1
-    display = {k: sorted(c.items(), key=lambda kv: (-kv[1], kv[0]))[0][0] for k, c in spelling.items()}
-    mfr_raw = year_cube(lambda o: manufacturer_key(o["Product Name"]))
-    manufacturers = {display[k]: v for k, v in sorted(mfr_raw.items(), key=lambda kv: display[kv[0]].lower())}
-    if len(manufacturers) != len(mfr_raw):
-        raise DataError("manufacturer display names collide")
+        units = round(o["Sales"] * UNITS)
+        if abs(units / UNITS - o["Sales"]) > 1e-9:
+            raise DataError(f"Sales {o['Sales']!r} has more than 4 decimal places")
+        cols["od"].append((o["order_date"] - epoch).days)
+        cols["ship"].append((o["ship_date"] - o["order_date"]).days)
+        cols["st"].append(st_i[o["State/Province"]])
+        cols["city"].append(cy_i[o["City"]])
+        cols["seg"].append(sg_i[o["Segment"]])
+        cols["sub"].append(sb_i[o["Sub-Category"]])
+        cols["prod"].append(pr_i[o["Product Name"]])
+        cols["cust"].append(cu_i[o["Customer Name"]])
+        cols["oid"].append(oi_i[o["Order ID"]])
+        cols["zip"].append(zp_i[str(o["Postal Code"])])
+        cols["qty"].append(int(o["Quantity"]))
+        cols["s"].append(units)
 
-    week_buckets: dict[dt.date, list[float]] = defaultdict(list)
-    for o in orders:
-        week_buckets[o["order_date"] - dt.timedelta(days=o["order_date"].weekday())].append(o["Sales"])
-    w, weekly = min(week_buckets), []
-    while w <= max(week_buckets):
-        weekly.append([w.isoformat(), fsum_round(week_buckets.get(w, []))])
-        w += dt.timedelta(days=7)
-
-    total = fsum_round(o["Sales"] for o in orders)
-
-    # ---- reconciliation: every cube must add back to the grand total
-    def check(name: str, value: float) -> None:
-        if abs(value - total) > TOLERANCE:
-            raise DataError(f"reconciliation failed: {name} sums to {value:.4f}, grand total is {total:.4f}")
-
-    for name, cube in (("region", region), ("category", category), ("sub-category", subcat),
-                       ("segment", segment), ("state", state_m), ("manufacturer", manufacturers)):
-        check(name, math.fsum(math.fsum(v) for v in cube.values()))
-    check("city", math.fsum(math.fsum(v) for c in cities.values() for v in c.values()))
-    check("weekly", math.fsum(v for _, v in weekly))
-    for s, c in cities.items():
-        by_year = [math.fsum(states[s]["m"][i * 12:(i + 1) * 12]) for i in range(len(years))]
-        for i, y in enumerate(years):
-            if abs(math.fsum(v[i] for v in c.values()) - by_year[i]) > TOLERANCE:
-                raise DataError(f"reconciliation failed: cities of {s} in {y}")
-    sub_to_cat = {o["Sub-Category"]: o["Category"] for o in orders}
-    for cat, series in category.items():
-        for i in range(len(months)):
-            if abs(math.fsum(v[i] for s, v in subcat.items() if sub_to_cat[s] == cat) - series[i]) > TOLERANCE:
-                raise DataError(f"reconciliation failed: sub-categories of {cat} in {months[i]}")
-
-    drawn = {r["name"] for r in map_asset["regions"]}
-    not_on_map = sorted(set(states) - drawn)
+    # ---- reconciliation: the exported rows must reproduce the source exactly
+    total = math.fsum(o["Sales"] for o in orders)
+    if abs(sum(cols["s"]) / UNITS - total) > TOLERANCE:
+        raise DataError("exported sales do not add up to the workbook total")
+    for k, v in cols.items():
+        if len(v) != len(orders):
+            raise DataError(f"column {k} has {len(v)} values for {len(orders)} rows")
+    not_on_map = sorted(set(states) - {r["name"] for r in map_asset["regions"]})
     if not_on_map:
         raise DataError(f"states/provinces with sales but no map shape: {not_on_map}")
 
+    if fallback:
+        moved = Counter(fallback.values())
+        notes.append(f"{len(fallback)} product name(s) are not in the reference manufacturer group; assigned by first word: "
+                     + ", ".join(f"{g} {n}" for g, n in sorted(moved.items())) + ".")
     today = dt.date.today()
     if last > today:
         notes.append(f"Order dates run to {last.isoformat()}, later than the build date {today.isoformat()} "
                      f"(the sample file is date-shifted); all rows are included as given.")
-    countries = Counter(o["Country/Region"] for o in orders)
+    countries_n = Counter(o["Country/Region"] for o in orders)
     return {
         "meta": {
             "file": xlsx.name, "sha256": hashlib.sha256(xlsx.read_bytes()).hexdigest(), "rows": len(orders),
-            "firstOrder": first.isoformat(), "lastOrder": last.isoformat(), "total": total,
-            "countries": dict(sorted(countries.items())), "notes": notes,
-            "manufacturerRule": "first word of Product Name (case-insensitive; HP / Hewlett Packard = Hewlett-Packard)",
+            "firstOrder": first.isoformat(), "lastOrder": last.isoformat(), "totalUnits": sum(cols["s"]), "units": UNITS,
+            "countries": dict(sorted(countries_n.items())), "notes": notes,
+            "manufacturerRule": "reference workbook's manufacturer group (1,871 product names); unlisted names by first word, else Other",
+            "manufacturerFallback": dict(sorted(fallback.items())),
         },
-        "years": years, "months": months, "weekly": weekly,
-        "region": region, "category": category, "subcat": subcat, "subcatCategory": dict(sorted(sub_to_cat.items())),
-        "segment": segment, "states": states, "cities": dict(cities), "manufacturers": manufacturers,
+        "years": years,
+        "dims": {
+            "state": states, "stateRegion": [rg_i[state_of[s]["Region"]] for s in states],
+            "stateCountry": [ct_i[state_of[s]["Country/Region"]] for s in states],
+            "region": regions, "country": countries, "city": cities, "segment": segments, "category": categories,
+            "subcat": subcats, "subcatCategory": [ca_i[sub_cat[s]] for s in subcats],
+            "product": products, "productMfr": [mf_i[mfr_of(p)] for p in products], "mfr": mfrs,
+            "customer": customers, "order": order_ids, "zip": zips,
+        },
+        "rows": cols,
     }
 
 
@@ -280,13 +282,15 @@ def main() -> int:
     ap.add_argument("--xlsx", type=Path, default=ROOT / "data" / "Sample - Superstore.xlsx")
     ap.add_argument("--template", type=Path, default=ROOT / "dashboard_template.html")
     ap.add_argument("--map", type=Path, default=ROOT / "assets" / "na_map.json")
+    ap.add_argument("--groups", type=Path, default=ROOT / "assets" / "manufacturer_groups.json")
     ap.add_argument("--out", type=Path, default=ROOT / "dashboard.html")
     args = ap.parse_args()
 
     try:
         map_asset = json.loads(args.map.read_text(encoding="utf-8"))
+        groups = json.loads(args.groups.read_text(encoding="utf-8"))["groups"]
         orders, notes = load_orders(args.xlsx)
-        data = build_data(orders, notes, args.xlsx, map_asset)
+        data = build_data(orders, notes, args.xlsx, map_asset, groups)
     except DataError as e:
         print(f"DATA ERROR - dashboard not written: {e}", file=sys.stderr)
         return 1
@@ -305,10 +309,12 @@ def main() -> int:
     print(f"source      {m['file']}  (sha256 {m['sha256'][:12]}...)")
     print(f"rows        {m['rows']:,}  ({', '.join(f'{k} {v:,}' for k, v in m['countries'].items())})")
     print(f"order dates {m['firstOrder']} .. {m['lastOrder']}")
-    print(f"total sales ${m['total']:,.2f}")
-    for i, y in enumerate(data["years"]):
-        print(f"  {y}      ${math.fsum(math.fsum(v[i * 12:(i + 1) * 12]) for v in data['region'].values()):,.2f}")
-    print("checks      columns, missing values, types, dates, key consistency, 9 reconciliations: all passed")
+    print(f"total sales ${m['totalUnits'] / UNITS:,.2f}")
+    od, s_ = data["rows"]["od"], data["rows"]["s"]
+    for y in data["years"]:
+        lo, hi = (dt.date(y, 1, 1) - dt.date(1970, 1, 1)).days, (dt.date(y + 1, 1, 1) - dt.date(1970, 1, 1)).days
+        print(f"  {y}      ${sum(v for d, v in zip(od, s_) if lo <= d < hi) / UNITS:,.2f}")
+    print("checks      columns, missing values, types, dates, key consistency, exact row export: all passed")
     for note in m["notes"]:
         print(f"note        {note}")
     print(f"wrote       {args.out}  ({args.out.stat().st_size / 1024:.0f} KB)")
