@@ -1,5 +1,7 @@
 # Sample Superstore – Sales Performance Dashboard
 
+**English** | [简体中文](README.zh-CN.md)
+
 A single-file, interactive HTML dashboard built from the **Sample - Superstore** Excel workbook, together with an independent audit that proves every number on the page matches the workbook.
 
 ![Dashboard preview](dashboard_preview.png)
